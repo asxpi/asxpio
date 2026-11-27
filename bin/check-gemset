@@ -1,6 +1,7 @@
 #!/usr/bin/env ruby
 # gemset.nix (what Nix builds) must name the same gem versions as
-# Gemfile.lock. After a Gemfile.lock change: nix run nixpkgs#bundix
+# Gemfile.lock. Renovate regenerates it with its gem updates (asxpi/renovate,
+# default.json); after a Gemfile.lock change by hand: nix run nixpkgs#bundix
 lock = {}
 File.read('Gemfile.lock').scan(/^    ([a-zA-Z0-9_.-]+) \(([^)]+)\)$/) do |name, ver|
   lock[name] = ver.sub(/-(x86|aarch64|arm|arm64)[a-z0-9_-]*\z/, '')
