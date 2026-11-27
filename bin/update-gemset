@@ -1,0 +1,101 @@
+#!/usr/bin/env ruby
+# Write gemset.nix (what Nix builds the gems from) for the versions in
+# Gemfile.lock, in bundix's format, without Nix: Renovate runs this after
+# a gem update (asxpi/renovate, default.json), in a container where bundix
+# cannot run. By hand `nix run nixpkgs#bundix` gives the same file.
+#
+# A gem whose version did not change keeps its hash; a new version is
+# downloaded from rubygems.org and hashed. CI builds the package, so a
+# wrong hash cannot pass.
+require 'bundler'
+require 'digest'
+require 'net/http'
+
+NIX32 = '0123456789abcdfghijklmnpqrsvwxyz'.freeze
+
+# Nix's base32: 5 bits at a time from the end of the digest
+def nix32(bytes)
+  ((bytes.size * 8 - 1) / 5).downto(0).map do |n|
+    i, j = (n * 5).divmod(8)
+    NIX32[((bytes.getbyte(i) >> j) | ((bytes.getbyte(i + 1) || 0) << (8 - j))) & 0x1f]
+  end.join
+end
+
+def fetch(url, hops = 5)
+  res = Net::HTTP.get_response(URI(url))
+  return fetch(res['location'], hops - 1) if res.is_a?(Net::HTTPRedirection) && hops.positive?
+  raise "#{url}: #{res.code}" unless res.is_a?(Net::HTTPSuccess)
+
+  res.body
+end
+
+lock = File.read('Gemfile.lock')
+abort 'update-gemset: only gems from rubygems.org are supported' if lock =~ /^(GIT|PATH)$/
+remote = lock[/^  remote: (\S+)/, 1].chomp('/')
+
+# name => { version:, deps: }, from the plain (ruby platform) entries: the
+# servers build every gem from source (BUNDLE_FORCE_RUBY_PLATFORM)
+specs = {}
+current = nil
+lock[/^GEM\n.*?^  specs:\n(.*?)^\n/m, 1].each_line do |line|
+  if (m = line.match(/^    (\S+) \(([^)-]+)\)$/))
+    current = specs[m[1]] = { version: m[2], deps: [] }
+  elsif line.start_with?('      ')
+    current&.fetch(:deps)&.push(line.split.first)
+  else
+    current = nil # a precompiled variant (name (1.2.3-x86_64-linux))
+  end
+end
+
+# The groups of each Gemfile entry reach everything it depends on. As in
+# bundix, a gem that is only there as a dependency is in "default" too.
+groups = Hash.new { |h, k| h[k] = [] }
+dsl = Bundler::Dsl.new
+dsl.eval_gemfile('Gemfile')
+dsl.dependencies.each do |dep|
+  queue = [dep.name]
+  seen = {}
+  until queue.empty?
+    name = queue.shift
+    next if seen[name] || !specs[name]
+
+    seen[name] = true
+    groups[name] |= dep.groups.map(&:to_s)
+    groups[name] |= ['default'] unless name == dep.name
+    queue.concat(specs[name][:deps])
+  end
+end
+
+known = {}
+if File.exist?('gemset.nix')
+  File.read('gemset.nix').scan(/^  "?([\w.-]+)"? = \{.*?sha256 = "(\w+)";.*?version = "([^"]+)";/m) do |name, sha, ver|
+    known[[name, ver]] = sha
+  end
+end
+
+list = ->(items) { "[#{items.map { |i| %("#{i}") }.join(' ')}]" }
+out = +"{\n"
+specs.sort.each do |name, spec|
+  next if groups[name].empty? # in the lock, but nothing in the Gemfile needs it
+
+  version = spec[:version]
+  sha = known[[name, version]] || begin
+    warn "update-gemset: hashing #{name} #{version}"
+    nix32(Digest::SHA256.digest(fetch("#{remote}/gems/#{name}-#{version}.gem")))
+  end
+  deps = spec[:deps].select { |d| specs[d] }.sort
+  out << "  #{name =~ /\A[a-zA-Z_][\w-]*\z/ ? name : %("#{name}")} = {\n"
+  out << "    dependencies = #{list.(deps)};\n" unless deps.empty?
+  out << "    groups = #{list.(groups[name].sort)};\n"
+  out << "    platforms = [];\n"
+  out << "    source = {\n"
+  out << "      remotes = #{list.([remote])};\n"
+  out << "      sha256 = \"#{sha}\";\n"
+  out << "      type = \"gem\";\n"
+  out << "    };\n"
+  out << "    version = \"#{version}\";\n"
+  out << "  };\n"
+end
+out << "}\n"
+File.write('gemset.nix', out)
+puts "update-gemset: gemset.nix written (#{out.scan(/^  \S+ = \{$/).size} gems)"

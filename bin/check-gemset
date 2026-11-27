@@ -1,7 +1,8 @@
 #!/usr/bin/env ruby
 # gemset.nix (what Nix builds) must name the same gem versions as
-# Gemfile.lock. Renovate regenerates it with its gem updates (asxpi/renovate,
-# default.json); after a Gemfile.lock change by hand: nix run nixpkgs#bundix
+# Gemfile.lock. Renovate regenerates it with its gem updates
+# (bin/update-gemset); after a Gemfile.lock change by hand run that, or
+# nix run nixpkgs#bundix: both write the same file.
 lock = {}
 File.read('Gemfile.lock').scan(/^    ([a-zA-Z0-9_.-]+) \(([^)]+)\)$/) do |name, ver|
   lock[name] = ver.sub(/-(x86|aarch64|arm|arm64)[a-z0-9_-]*\z/, '')
@@ -15,6 +16,6 @@ bad += (lock.keys - gemset.keys).map { |n| "#{n}: in Gemfile.lock, missing from 
 if bad.empty?
   puts "gemset.nix matches Gemfile.lock (#{gemset.size} gems)"
 else
-  puts bad, '', 'Run: nix run nixpkgs#bundix'
+  puts bad, '', 'Run: bin/update-gemset (or nix run nixpkgs#bundix)'
   exit 1
 end
